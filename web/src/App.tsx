@@ -253,13 +253,14 @@ function App() {
                     ? { background: 'rgba(14, 203, 129, 0.1)', color: '#0ECB81', border: '1px solid rgba(14, 203, 129, 0.2)' }
                     : { background: 'rgba(246, 70, 93, 0.1)', color: '#F6465D', border: '1px solid rgba(246, 70, 93, 0.2)' }
                   }
+                  title={`step ${status.cycle_step || 0}/${status.cycle_total || 0} | ${status.last_response_core || ''}`}
                 >
                   <div
                     className={`w-2 h-2 rounded-full ${status.is_running ? 'pulse-glow' : ''}`}
                     style={{ background: status.is_running ? '#0ECB81' : '#F6465D' }}
                   />
                   <span className="font-semibold mono text-xs">
-                    {t(status.is_running ? 'running' : 'stopped', language)}
+                    {t(status.is_running ? 'running' : 'stopped', language)} {status.cycle_step || 0}/{status.cycle_total || 0}
                   </span>
                 </div>
               )}
@@ -391,14 +392,29 @@ function TraderDetailsPage({
         </div>
       </div>
 
-      {/* Debug Info */}
-      {account && (
-        <div className="mb-4 p-3 rounded text-xs font-mono" style={{ background: '#1E2329', border: '1px solid #2B3139' }}>
-          <div style={{ color: '#848E9C' }}>
-            🔄 Last Update: {lastUpdate} | Total Equity: {account.total_equity?.toFixed(2) || '0.00'} |
-            Available: {account.available_balance?.toFixed(2) || '0.00'} | P&L: {account.total_pnl?.toFixed(2) || '0.00'}{' '}
-            ({account.total_pnl_pct?.toFixed(2) || '0.00'}%)
-          </div>
+      {/* Runtime Status Line */}
+      {(account || status) && (
+        <div className="mb-4 p-3 rounded text-xs font-mono space-y-2" style={{ background: '#1E2329', border: '1px solid #2B3139' }}>
+          {account && (
+            <div style={{ color: '#848E9C' }}>
+              🔄 Last Update: {lastUpdate} | Total Equity: {account.total_equity?.toFixed(2) || '0.00'} |
+              Available: {account.available_balance?.toFixed(2) || '0.00'} | P&L: {account.total_pnl?.toFixed(2) || '0.00'}{' '}
+              ({account.total_pnl_pct?.toFixed(2) || '0.00'}%)
+            </div>
+          )}
+          {status && (
+            <div
+              className="rounded px-2 py-1"
+              style={{
+                background: status.last_response_ok ? 'rgba(14, 203, 129, 0.08)' : 'rgba(246, 70, 93, 0.08)',
+                color: status.last_response_ok ? '#0ECB81' : '#F6465D',
+                border: `1px solid ${status.last_response_ok ? 'rgba(14, 203, 129, 0.2)' : 'rgba(246, 70, 93, 0.2)'}`,
+              }}
+            >
+              📦 Progress: step {status.cycle_step || 0}/{status.cycle_total || 0} | stage: {status.cycle_stage || 'idle'} |
+              response: {status.last_response_ok ? 'OK' : 'ERR'} | core: {status.last_response_core || '-'}
+            </div>
+          )}
         </div>
       )}
 
