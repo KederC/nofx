@@ -10,6 +10,7 @@ import (
 	"nofx/mcp"
 	"nofx/pool"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -83,6 +84,13 @@ type AutoTrader struct {
 	startTime             time.Time        // 系统启动时间
 	callCount             int              // AI调用次数
 	positionFirstSeenTime map[string]int64 // 持仓首次出现时间 (symbol_side -> timestamp毫秒)
+	mu                    sync.RWMutex
+	cycleStage            string
+	cycleStep             int
+	cycleTotalSteps       int
+	lastResponseOK        bool
+	lastResponseCore      string
+	lastPacketAt          time.Time
 }
 
 // NewAutoTrader 创建自动交易器
@@ -177,7 +185,21 @@ func NewAutoTrader(config AutoTraderConfig) (*AutoTrader, error) {
 		callCount:             0,
 		isRunning:             false,
 		positionFirstSeenTime: make(map[string]int64),
+		cycleStage:            "idle",
+		lastResponseCore:      "初始化完成，等待首轮执行",
 	}, nil
+}
+
+func (at *AutoTrader) updateCycleStatus(stage string, step, total int, responseOK bool, core string) {
+	at.mu.Lock()
+	defer at.mu.Unlock()
+
+	at.cycleStage = stage
+	at.cycleStep = step
+	at.cycleTotalSteps = total
+	at.lastResponseOK = responseOK
+	at.lastResponseCore = core
+	at.lastPacketAt = time.Now()
 }
 
 // Run 运行自动交易主循环
@@ -216,11 +238,13 @@ func (at *AutoTrader) Stop() {
 
 // runCycle 运行一个交易周期（使用AI全权决策）
 func (at *AutoTrader) runCycle() error {
+	totalSteps := 6
 	at.callCount++
+	at.updateCycleStatus("cycle_start", 1, totalSteps, true, fmt.Sprintf("开始第 %d 轮", at.callCount))
 
-	log.Printf("\n" + strings.Repeat("=", 70))
+	log.Print("\n" + strings.Repeat("=", 70))
 	log.Printf("⏰ %s - AI决策周期 #%d", time.Now().Format("2006-01-02 15:04:05"), at.callCount)
-	log.Printf(strings.Repeat("=", 70))
+	log.Print(strings.Repeat("=", 70))
 
 	// 创建决策记录
 	record := &logger.DecisionRecord{
@@ -234,6 +258,7 @@ func (at *AutoTrader) runCycle() error {
 		log.Printf("⏸ 风险控制：暂停交易中，剩余 %.0f 分钟", remaining.Minutes())
 		record.Success = false
 		record.ErrorMessage = fmt.Sprintf("风险控制暂停中，剩余 %.0f 分钟", remaining.Minutes())
+		at.updateCycleStatus("risk_pause", 1, totalSteps, false, record.ErrorMessage)
 		at.decisionLogger.LogDecision(record)
 		return nil
 	}
@@ -250,9 +275,11 @@ func (at *AutoTrader) runCycle() error {
 	if err != nil {
 		record.Success = false
 		record.ErrorMessage = fmt.Sprintf("构建交易上下文失败: %v", err)
+		at.updateCycleStatus("build_context_failed", 2, totalSteps, false, record.ErrorMessage)
 		at.decisionLogger.LogDecision(record)
 		return fmt.Errorf("构建交易上下文失败: %w", err)
 	}
+	at.updateCycleStatus("context_ready", 2, totalSteps, true, fmt.Sprintf("上下文已就绪，候选币种 %d", len(ctx.CandidateCoins)))
 
 	// 保存账户状态快照
 	record.AccountState = logger.AccountSnapshot{
@@ -287,6 +314,7 @@ func (at *AutoTrader) runCycle() error {
 
 	// 4. 调用AI获取完整决策
 	log.Println("🤖 正在请求AI分析并决策...")
+	at.updateCycleStatus("ai_request", 3, totalSteps, true, "正在请求 AI 决策")
 	decision, err := decision.GetFullDecision(ctx, at.mcpClient)
 
 	// 即使有错误，也保存思维链、决策和输入prompt（用于debug）
@@ -302,26 +330,28 @@ func (at *AutoTrader) runCycle() error {
 	if err != nil {
 		record.Success = false
 		record.ErrorMessage = fmt.Sprintf("获取AI决策失败: %v", err)
+		at.updateCycleStatus("ai_request_failed", 3, totalSteps, false, record.ErrorMessage)
 
 		// 打印AI思维链（即使有错误）
 		if decision != nil && decision.CoTTrace != "" {
-			log.Printf("\n" + strings.Repeat("-", 70))
+			log.Print("\n" + strings.Repeat("-", 70))
 			log.Println("💭 AI思维链分析（错误情况）:")
 			log.Println(strings.Repeat("-", 70))
 			log.Println(decision.CoTTrace)
-			log.Printf(strings.Repeat("-", 70) + "\n")
+			log.Print(strings.Repeat("-", 70) + "\n")
 		}
 
 		at.decisionLogger.LogDecision(record)
 		return fmt.Errorf("获取AI决策失败: %w", err)
 	}
+	at.updateCycleStatus("ai_decision_ready", 4, totalSteps, true, fmt.Sprintf("AI 返回 %d 条决策", len(decision.Decisions)))
 
 	// 5. 打印AI思维链
-	log.Printf("\n" + strings.Repeat("-", 70))
+	log.Print("\n" + strings.Repeat("-", 70))
 	log.Println("💭 AI思维链分析:")
 	log.Println(strings.Repeat("-", 70))
 	log.Println(decision.CoTTrace)
-	log.Printf(strings.Repeat("-", 70) + "\n")
+	log.Print(strings.Repeat("-", 70) + "\n")
 
 	// 6. 打印AI决策
 	log.Printf("📋 AI决策列表 (%d 个):\n", len(decision.Decisions))
@@ -336,6 +366,7 @@ func (at *AutoTrader) runCycle() error {
 
 	// 7. 对决策排序：确保先平仓后开仓（防止仓位叠加超限）
 	sortedDecisions := sortDecisionsByPriority(decision.Decisions)
+	at.updateCycleStatus("execution_prepare", 4, totalSteps, true, fmt.Sprintf("已排序，待执行 %d 条", len(sortedDecisions)))
 
 	log.Println("🔄 执行顺序（已优化）: 先平仓→后开仓")
 	for i, d := range sortedDecisions {
@@ -344,7 +375,15 @@ func (at *AutoTrader) runCycle() error {
 	log.Println()
 
 	// 执行决策并记录结果
-	for _, d := range sortedDecisions {
+	for i, d := range sortedDecisions {
+		at.updateCycleStatus(
+			"execution_packet",
+			5,
+			totalSteps,
+			true,
+			fmt.Sprintf("执行数据包 %d/%d: %s %s", i+1, len(sortedDecisions), d.Symbol, d.Action),
+		)
+
 		actionRecord := logger.DecisionAction{
 			Action:    d.Action,
 			Symbol:    d.Symbol,
@@ -359,9 +398,11 @@ func (at *AutoTrader) runCycle() error {
 			log.Printf("❌ 执行决策失败 (%s %s): %v", d.Symbol, d.Action, err)
 			actionRecord.Error = err.Error()
 			record.ExecutionLog = append(record.ExecutionLog, fmt.Sprintf("❌ %s %s 失败: %v", d.Symbol, d.Action, err))
+			at.updateCycleStatus("execution_packet_failed", 5, totalSteps, false, err.Error())
 		} else {
 			actionRecord.Success = true
 			record.ExecutionLog = append(record.ExecutionLog, fmt.Sprintf("✓ %s %s 成功", d.Symbol, d.Action))
+			at.updateCycleStatus("execution_packet_ok", 5, totalSteps, true, fmt.Sprintf("%s %s 成功", d.Symbol, d.Action))
 			// 成功执行后短暂延迟
 			time.Sleep(1 * time.Second)
 		}
@@ -372,7 +413,11 @@ func (at *AutoTrader) runCycle() error {
 	// 8. 保存决策记录
 	if err := at.decisionLogger.LogDecision(record); err != nil {
 		log.Printf("⚠ 保存决策记录失败: %v", err)
+		at.updateCycleStatus("persist_failed", 6, totalSteps, false, fmt.Sprintf("保存记录失败: %v", err))
+		return nil
 	}
+
+	at.updateCycleStatus("cycle_done", 6, totalSteps, record.Success, "本轮执行完成")
 
 	return nil
 }
@@ -742,25 +787,40 @@ func (at *AutoTrader) GetDecisionLogger() *logger.DecisionLogger {
 
 // GetStatus 获取系统状态（用于API）
 func (at *AutoTrader) GetStatus() map[string]interface{} {
+	at.mu.RLock()
+	cycleStage := at.cycleStage
+	cycleStep := at.cycleStep
+	cycleTotalSteps := at.cycleTotalSteps
+	lastResponseOK := at.lastResponseOK
+	lastResponseCore := at.lastResponseCore
+	lastPacketAt := at.lastPacketAt
+	at.mu.RUnlock()
+
 	aiProvider := "DeepSeek"
 	if at.config.UseQwen {
 		aiProvider = "Qwen"
 	}
 
 	return map[string]interface{}{
-		"trader_id":       at.id,
-		"trader_name":     at.name,
-		"ai_model":        at.aiModel,
-		"exchange":        at.exchange,
-		"is_running":      at.isRunning,
-		"start_time":      at.startTime.Format(time.RFC3339),
-		"runtime_minutes": int(time.Since(at.startTime).Minutes()),
-		"call_count":      at.callCount,
-		"initial_balance": at.initialBalance,
-		"scan_interval":   at.config.ScanInterval.String(),
-		"stop_until":      at.stopUntil.Format(time.RFC3339),
-		"last_reset_time": at.lastResetTime.Format(time.RFC3339),
-		"ai_provider":     aiProvider,
+		"trader_id":          at.id,
+		"trader_name":        at.name,
+		"ai_model":           at.aiModel,
+		"exchange":           at.exchange,
+		"is_running":         at.isRunning,
+		"start_time":         at.startTime.Format(time.RFC3339),
+		"runtime_minutes":    int(time.Since(at.startTime).Minutes()),
+		"call_count":         at.callCount,
+		"initial_balance":    at.initialBalance,
+		"scan_interval":      at.config.ScanInterval.String(),
+		"stop_until":         at.stopUntil.Format(time.RFC3339),
+		"last_reset_time":    at.lastResetTime.Format(time.RFC3339),
+		"ai_provider":        aiProvider,
+		"cycle_stage":        cycleStage,
+		"cycle_step":         cycleStep,
+		"cycle_total":        cycleTotalSteps,
+		"last_response_ok":   lastResponseOK,
+		"last_response_core": lastResponseCore,
+		"last_packet_at":     lastPacketAt.Format(time.RFC3339),
 	}
 }
 

@@ -11,6 +11,12 @@ export interface SystemStatus {
   stop_until: string;
   last_reset_time: string;
   ai_provider: string;
+  cycle_stage: string;
+  cycle_step: number;
+  cycle_total: number;
+  last_response_ok: boolean;
+  last_response_core: string;
+  last_packet_at: string;
 }
 
 export interface AccountInfo {
